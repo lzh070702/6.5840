@@ -8,12 +8,12 @@ package raft
 // raft interface.
 
 import (
-	//	"bytes"
+	"bytes"
 	"math/rand"
 	"sync"
 	"time"
 
-	//	"6.5840/labgob"
+	"6.5840/labgob"
 	"6.5840/labrpc"
 	"6.5840/raftapi"
 	"6.5840/tester1"
@@ -91,6 +91,12 @@ func (rf *Raft) persist() {
 	// e.Encode(rf.yyy)
 	// raftstate := w.Bytes()
 	// rf.persister.Save(raftstate, nil)
+	w := new(bytes.Buffer)
+	e := labgob.NewEncoder(w)
+	e.Encode(rf.currentTerm)
+	e.Encode(rf.votedFor)
+	e.Encode(rf.log)
+	rf.persister.Save(w.Bytes(), nil)
 }
 
 // restore previously persisted state.
@@ -111,6 +117,23 @@ func (rf *Raft) readPersist(data []byte) {
 	//   rf.xxx = xxx
 	//   rf.yyy = yyy
 	// }
+	r := bytes.NewBuffer(data)
+	d := labgob.NewDecoder(r)
+	var currentTerm int
+	var votedFor int
+	var log []LogEntry
+	if d.Decode(&currentTerm) != nil ||
+		d.Decode(&votedFor) != nil ||
+		d.Decode(&log) != nil {
+		return
+	}
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	rf.currentTerm = currentTerm
+	rf.votedFor = votedFor
+	if len(log) > 0 {
+		rf.log = log
+	}
 }
 
 // how many bytes in Raft's persisted log?
@@ -157,11 +180,13 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 	if args.Term < rf.currentTerm {
 		return
 	}
+	changed := false
 	if args.Term > rf.currentTerm {
 		rf.currentTerm = args.Term
 		rf.votedFor = -1
 		rf.state = Follower
 		rf.lastHeartbeat = time.Now()
+		changed = true
 	}
 	lastLogIndex := len(rf.log) - 1
 	lastLogTerm := rf.log[lastLogIndex].Term
@@ -172,6 +197,10 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 		rf.state = Follower
 		rf.lastHeartbeat = time.Now()
 		reply.VoteGranted = true
+		changed = true
+	}
+	if changed {
+		rf.persist()
 	}
 	reply.Term = rf.currentTerm
 }
@@ -207,6 +236,7 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 	if args.Term > rf.currentTerm {
 		rf.currentTerm = args.Term
 		rf.votedFor = -1
+		rf.persist()
 	}
 	rf.state = Follower
 	rf.lastHeartbeat = time.Now()
@@ -226,18 +256,24 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 		reply.XIndex = i
 		return
 	}
+	logChanged := false
 	for i, entry := range args.Entries {
 		idx := args.PrevLogIndex + 1 + i
 		if idx < len(rf.log) {
 			if rf.log[idx].Term != entry.Term {
 				rf.log = rf.log[:idx]
 				rf.log = append(rf.log, args.Entries[i:]...)
+				logChanged = true
 				break
 			}
 		} else {
 			rf.log = append(rf.log, args.Entries[i:]...)
+			logChanged = true
 			break
 		}
+	}
+	if logChanged {
+		rf.persist()
 	}
 	lastNew := args.PrevLogIndex + len(args.Entries)
 	if args.LeaderCommit > rf.commitIndex {
@@ -287,6 +323,7 @@ func (rf *Raft) sendAppendEntries(server int, term int) {
 		rf.votedFor = -1
 		rf.state = Follower
 		rf.lastHeartbeat = time.Now()
+		rf.persist()
 		return
 	}
 	if rf.state != Leader || rf.currentTerm != term {
@@ -370,6 +407,7 @@ func (rf *Raft) startElectionLocked() {
 	rf.votes = 1
 	rf.lastHeartbeat = time.Now()
 	rf.electionTimeout = time.Duration(minElectionTimeout+rand.Int63()%int64(maxElectionTimeout-minElectionTimeout)) * time.Millisecond
+	rf.persist()
 	args := &RequestVoteArgs{
 		Term:         rf.currentTerm,
 		CandidateId:  rf.me,
@@ -398,6 +436,7 @@ func (rf *Raft) requestVote(server int, term int, args *RequestVoteArgs) {
 		rf.votedFor = -1
 		rf.state = Follower
 		rf.lastHeartbeat = time.Now()
+		rf.persist()
 		return
 	}
 	if reply.VoteGranted {
@@ -503,6 +542,7 @@ func (rf *Raft) Start(command interface{}) (int, int, bool) {
 	term := rf.currentTerm
 	rf.matchIndex[rf.me] = index
 	rf.nextIndex[rf.me] = index + 1
+	rf.persist()
 	rf.mu.Unlock()
 	for i := range rf.peers {
 		if i != rf.me {
